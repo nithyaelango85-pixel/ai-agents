@@ -5,6 +5,15 @@ Lab 2: TAO Agent with FastMCP Weather Server
 A TRUE agentic implementation where the LLM dynamically selects which
 tools to call and when to stop. This demonstrates:
 
+* **LLM-Driven Control Flow**: Agent loop runs until LLM says "DONE"
+* **Dynamic Tool Selection**: LLM chooses which MCP tool to invoke each step
+* **Flexible Reasoning**: Can handle queries requiring different tool sequences
+* **TAO Protocol**: Full thought/action/observation trace with real agent behavior
+
+Example Flows:
+1. Standard: geocode → get_weather → convert_c_to_f → DONE
+2. With coords: get_weather → convert_c_to_f → DONE (skip geocode)
+3. Celsius OK: geocode → get_weather → DONE (skip conversion)
 
 Prerequisites: FastMCP weather server must be running on localhost:8000
 """
@@ -32,11 +41,48 @@ from langchain_ollama import ChatOllama
 # ║     hardcoded in this prompt.                                    ║
 # ╚══════════════════════════════════════════════════════════════════╝
 SYSTEM_TEMPLATE = textwrap.dedent("""
+You are a weather information agent. The following tools are advertised
+by the MCP server you are connected to — use only these:
+
+{TOOLS}
+
+IMPORTANT: When you have enough information to answer the user's question,
+respond with:
+Thought: I have all the information needed
+Action: DONE
+Args: {}
+
+For each step where you need to call a tool, respond with EXACTLY three lines:
+
+Thought: <your reasoning about what to do next>
+Action: <one of the tool names listed above, or DONE>
+Args: <valid JSON arguments for the tool — use the EXACT argument names shown
+       in the tool's signature above; do not invent new names like "query">
+
+Format example (use a real tool name from the list above):
+Thought: <your reasoning>
+Action: <tool_name>
+Args: {"key": "value"}
+
+Do NOT add extra text. Do NOT explain after your three lines.
 """).strip()
 
 
 def describe_tool(tool) -> str:
     """Render an MCP Tool object as a short signature + description block."""
+    schema = getattr(tool, "inputSchema", None) or {}
+    props = schema.get("properties", {}) if isinstance(schema, dict) else {}
+    required = set(schema.get("required", []) if isinstance(schema, dict) else [])
+
+    sig_args = ", ".join(f"{k}: {v.get('type', 'any')}" for k, v in props.items())
+    lines = [f"{tool.name}({sig_args})"]
+    if tool.description:
+        lines.append(f"    {tool.description.strip().splitlines()[0]}")
+    for k, v in props.items():
+        marker = " (required)" if k in required else ""
+        pdesc = v.get("description", "")
+        lines.append(f"    - {k}: {v.get('type', 'any')}{marker} {pdesc}".rstrip())
+    return "\n".join(lines)
 
 # Regex patterns for parsing LLM responses
 ACTION_RE = re.compile(r"Action:\s*(\w+)", re.IGNORECASE)
@@ -88,21 +134,59 @@ def extract_city(prompt: str) -> Optional[str]:
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 4.  Dynamic TAO loop with LLM-controlled tool selection          ║
 # ╚══════════════════════════════════════════════════════════════════╝
+async def run_dynamic(city: str, max_steps: int = 10) -> None:
+    """
+    Run a dynamic TAO agent loop where the LLM decides which tools to call.
+
+    Args:
+        city: The city to query about
+        max_steps: Maximum number of tool calls to prevent infinite loops
+    """
     llm = ChatOllama(model="llama3.2", temperature=0.0)
 
     async with Client("http://127.0.0.1:8000/mcp/") as mcp:
         # Discover the tools dynamically from the MCP server, then inject
-        # them into the system prompt. The agent does not know what tools
-        # exist until the server tells it.
+        # them into the system prompt. This is the key MCP idea: the
+        # client/agent does not know what tools exist until the server tells it.
+        tools = await mcp.list_tools()
+        tool_block = "\n\n".join(describe_tool(t) for t in tools)
+        system_prompt = SYSTEM_TEMPLATE.replace("{TOOLS}", tool_block)
+
+        print("\n--- Tools advertised by MCP server ---")
+        print(tool_block)
+        print()
 
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": f"What is the current weather in {city}?"},
         ]
 
+        print("\n" + "="*60)
+        print("Dynamic TAO Agent - LLM Controls Tool Selection")
+        print("="*60 + "\n")
+
+        # Store context for final answer
+        context = {
+            "city": city,
+            "latitude": None,
+            "longitude": None,
+            "temperature_c": None,
+            "temperature_f": None,
+            "conditions": None,
+        }
 
         for step in range(1, max_steps + 1):
             print(f"[Step {step}]")
+
+            # Get LLM's decision
+            response = llm.invoke(messages).content.strip()
+            print(response)
+
+            # Parse the action
+            action_match = ACTION_RE.search(response)
+            if not action_match:
+                print("\n❌ Error: Could not parse Action from LLM response")
+                return
 
             action = action_match.group(1).lower()
 
@@ -138,7 +222,11 @@ def extract_city(prompt: str) -> Optional[str]:
                 print(f"\n❌ Error: Invalid JSON in Args: {e}")
                 return
 
+            # Dynamically call the tool the LLM selected
+            print(f"\n→ Calling MCP tool: {action}({json.dumps(args)})")
 
+            try:
+                result = unwrap(await mcp.call_tool(action, args))
             except ToolError as e:
                 print(f"❌ MCP Error: {e}\n")
                 # Add error to conversation and let LLM try to recover
@@ -166,6 +254,16 @@ def extract_city(prompt: str) -> Optional[str]:
                 context["conditions"] = result.get("conditions")
             elif action == "convert_c_to_f":
                 context["temperature_f"] = float(result)
+
+            # Show observation
+            observation = f"Observation: {json.dumps(result) if isinstance(result, dict) else result}"
+            print(observation)
+            print()
+
+            # Add to conversation history
+            messages.append({"role": "assistant", "content": response})
+            messages.append({"role": "user", "content": observation})
+
         # Max steps reached
         print(f"\n⚠️  Reached maximum steps ({max_steps}) without completion")
         print("Partial information gathered:")
